@@ -15,7 +15,7 @@
 //   4. 每日签到：magpie 负责调度（auth.checkin 钩子，每个北京日一次），插件只实现「怎么签」
 
 import { openBrowserSession } from "./browser.mjs";
-import { limitFor } from "./contexts.mjs";
+import { limitFor, withWindows } from "./contexts.mjs";
 
 const PROVIDER = "jarvis";
 const DEFAULT_BASE = "https://jarvisai.to";
@@ -227,6 +227,7 @@ function aliasOf(k, counts) {
 
 // 模型 id 直接就是「前缀-别名-实际模型」，不带任何内部标记，UI 里干净可读。
 function buildModelMap(keys, limits = {}, provider = null) {
+  provider = withWindows(provider, PROVIDER);
   const out = {};
   const counts = {};
   const outputWindow = Number.isSafeInteger(limits.outputWindow) && limits.outputWindow > 0
