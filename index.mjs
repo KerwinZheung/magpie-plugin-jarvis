@@ -244,6 +244,22 @@ function resolveModel(id, keys) {
   return null;
 }
 
+// 网页令牌可能直接是 JWT，也可能是从 localStorage 复制出来的一整段 JSON。
+function parseTokenInput(raw) {
+  const text = String(raw ?? "").trim();
+  if (!text) return {};
+  if (text.startsWith("{")) {
+    try {
+      const j = JSON.parse(text);
+      return {
+        accessToken: String(j.auth_token ?? j.accessToken ?? j.token ?? "").trim(),
+        refreshToken: String(j.refresh_token ?? j.refreshToken ?? "").trim(),
+      };
+    } catch { /* 当作裸令牌处理 */ }
+  }
+  return { accessToken: text.replace(/^Bearer\s+/i, "").trim(), refreshToken: "" };
+}
+
 // ---------------------------------------------------------------- 签到
 
 // 贾维斯有自己的签到页 https://jarvisai.to/perks/（"签到 · 战甲补给"），
@@ -347,6 +363,72 @@ export const JarvisPlugin = async (input, options) => {
     auth: {
       provider: PROVIDER,
       methods: [
+        {
+          // 站点登录被 Cloudflare Turnstile 守着，纯 HTTP 登录拿不到 token，
+          // 只能让用户从浏览器里把 auth_token 复制过来。签到要的也是这个 JWT。
+          type: "api",
+          label: "贾维斯公益站 网页令牌（Turnstile 挡着登录时用，可自动签到）",
+          prompts: [
+            {
+              type: "password",
+              key: "accessToken",
+              message: "网页 access_token（浏览器 localStorage 的 auth_token）",
+              placeholder: "eyJhbGciOi…",
+            },
+            {
+              type: "password",
+              key: "refreshToken",
+              message: "refresh_token（可选，用于自动续期）",
+              placeholder: "localStorage 的 refresh_token",
+            },
+            {
+              type: "password",
+              key: "apiKey",
+              message: "API key（可选，留空则自动用账号下已有的 key）",
+              placeholder: "sk-…",
+            },
+          ],
+          async authorize(inputs) {
+            const parsed = parseTokenInput(inputs?.accessToken);
+            const accessToken = parsed.accessToken;
+            const refreshToken = parsed.refreshToken || String(inputs?.refreshToken ?? "").trim();
+            if (!accessToken) return { type: "failed", error: "缺少 access_token" };
+
+            let me = null;
+            try { me = await currentUser(panelBase, accessToken); }
+            catch (err) { return { type: "failed", error: `无法访问面板：${String(err?.message ?? err)}` }; }
+            if (!me) return { type: "failed", error: "网页令牌无效或已过期（/auth/me 未通过），请在浏览器里重新复制 auth_token" };
+
+            let keys = [];
+            try { keys = await collectKeys(panelBase, apiBase, accessToken); }
+            catch (err) { return { type: "failed", error: `读取已有 key 失败：${String(err?.message ?? err)}` }; }
+
+            const explicit = String(inputs?.apiKey ?? "").trim();
+            if (!keys.length && explicit) {
+              let models = [];
+              try { ({ models } = await listModels(apiBase, explicit)); } catch { models = []; }
+              keys = [{ id: 0, name: "manual", key: explicit, groupId: null, models }];
+            }
+            if (!keys.length) {
+              return { type: "failed", error: "账号下没有可用的 key，请先在贾维斯面板创建一把，或直接填 API key" };
+            }
+
+            const email = me?.email ?? null;
+            return {
+              type: "success",
+              key: keys[0].key,
+              ...(email ? { accountId: email } : {}),
+              metadata: {
+                email,
+                accessToken,
+                refreshToken,
+                userId: me?.id ?? null,
+                keys: keys.map((k) => ({ id: k.id, name: k.name, key: k.key, groupId: k.groupId })),
+                primary: keys[0].key,
+              },
+            };
+          },
+        },
         {
           type: "api",
           label: "贾维斯公益站 账号登录（邮箱 + 密码，用已有 key，名称作别名）",
