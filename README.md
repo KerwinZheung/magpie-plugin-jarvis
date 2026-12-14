@@ -7,7 +7,7 @@
 1. **邮箱 + 密码登录**：换面板 JWT；刷新令牌一次一换，续期后自动写回，不会把账号刷成 `REFRESH_TOKEN_INVALID`。
 2. **自动识别 key**：账号下已有的 key 全部复用，一把都没有才建一把 `magpie-1`（不重复建）。
 3. **别名模型**：每把 key 的名称当作别名，模型显示成 `JV-<key名称>-<真实模型>`。请求时插件把别名还原成真实模型名，并换成该别名对应的 key。
-4. **每日签到**：先探 `GET /api/checkin/status`；站点没开签到（404）时返回 `该站没有开启每日签到`，开了就自动走 `POST /api/checkin` 领取，不用改插件。
+4. **每日签到**：站点自己的签到页是 <https://jarvisai.to/perks/>（"签到 · 战甲补给"），接口在 `/perks/api/` 下：`GET status` 查状态、`POST checkin` 领取。插件优先走这套；站点若改回 Sub2API 的 `/api/checkin` 扩展，会自动回退过去。
 
 ## 安装
 
@@ -24,11 +24,14 @@ magpie plugin login jarvis
 JV-<key名称>-<真实模型>     例如  JV-默认-gpt-5.6-sol
 ```
 
-## 签到现状（2026-12-14 实测）
+## 签到
 
-`https://jarvisai.to/api/checkin/status` → **404**，`/api/checkin` → **404**，`/checkin/` 只是前端 404 页。
-即站点当前**没有每日签到接口**，插件会如实报 `该站没有开启每日签到`。
-若站点之后上线签到（Sub2API 的 checkin 扩展），插件无需改动即可自动签到。
+- 已签：`今天已签到（连签 N 天）`
+- 成功：`签到成功，+$X.XX（连签 N 天）`
+- 账号被封：`账号已停用，无法签到`
+- 站点没有签到接口：`该站没有开启每日签到`
+
+签到用面板 JWT（网页里的 `localStorage.auth_token`），API key 调不了 `/perks/api/*`。
 
 ## 说明
 

@@ -246,15 +246,24 @@ function resolveModel(id, keys) {
 
 // ---------------------------------------------------------------- 签到
 
+// 贾维斯有自己的签到页 https://jarvisai.to/perks/（"签到 · 战甲补给"），
+// 接口挂在 /perks/api/ 下：GET status、POST checkin，返回
+//   status:  { user:{banned}, checkin:{done, amount, tomorrow, streak, ladder[], today, month[]}, spend, rebate, ... }
+//   checkin: { amount, streak }
+// 万一站点改回 Sub2API 自带的 /api/checkin 扩展，这里自动回退过去。
 async function checkinStatus(baseUrl, token) {
-  const r = await httpJson(`${baseUrl}/api/checkin/status`, { token });
-  if (r.status === 404) return { unsupported: true };
-  if (!r.ok) return { error: errText(r) };
-  return { data: unwrap(r.json) ?? {} };
+  const perks = await httpJson(`${baseUrl}/perks/api/status`, { token });
+  if (perks.ok) return { kind: "perks", data: perks.json ?? {} };
+  if (perks.status !== 404) return { error: errText(perks) };
+  const ext = await httpJson(`${baseUrl}/api/checkin/status`, { token });
+  if (ext.status === 404) return { unsupported: true };
+  if (!ext.ok) return { error: errText(ext) };
+  return { kind: "ext", data: unwrap(ext.json) ?? {} };
 }
 
-async function doCheckin(baseUrl, token) {
-  const r = await httpJson(`${baseUrl}/api/checkin`, { method: "POST", token });
+async function doCheckin(baseUrl, token, kind) {
+  const url = kind === "perks" ? `${baseUrl}/perks/api/checkin` : `${baseUrl}/api/checkin`;
+  const r = await httpJson(url, { method: "POST", token });
   if (r.status === 404) return { unsupported: true };
   if (!r.ok) return { error: errText(r) };
   return { data: unwrap(r.json) ?? {} };
@@ -448,7 +457,8 @@ export const JarvisPlugin = async (input, options) => {
         };
       },
 
-      // 每日签到：GET /api/checkin/status → POST /api/checkin（Bearer 面板 JWT）
+      // 每日签到：先走 /perks/api/status + /perks/api/checkin（站点自己的签到页），
+      // 站点若改回 Sub2API 的 /api/checkin 扩展则自动回退。Bearer 面板 JWT。
       async checkin(getAuth) {
         let auth = await getAuth();
         try { auth = (await ensureFreshPanelAuth(auth)) || auth; } catch {}
@@ -466,25 +476,34 @@ export const JarvisPlugin = async (input, options) => {
           return { outcome: "failed", message: `读取签到状态失败：${status.error}` };
         }
 
+        const perks = status.kind === "perks";
         const d = status.data ?? {};
-        if (d.checked === true || d.checked_in === true) {
-          return { outcome: "done", message: `今日已签到（连续 ${Number(d.streak) || 0} 天）` };
+        const state = perks ? (d.checkin ?? {}) : d;
+        const done = perks ? state.done === true : (d.checked === true || d.checked_in === true);
+        if (done) {
+          return {
+            outcome: "done",
+            message: `今天已签到（连签 ${Number(state.streak) || 0} 天）`,
+          };
         }
-        if (d.enabled === false) return { outcome: "inactive", message: d.notice || "该站签到未开启" };
+        if (perks && d.user?.banned) return { outcome: "ineligible", message: "账号已停用，无法签到" };
+        if (!perks && d.enabled === false) return { outcome: "inactive", message: d.notice || "该站签到未开启" };
 
         let claimed;
-        try { claimed = await doCheckin(baseUrl, token); }
+        try { claimed = await doCheckin(baseUrl, token, status.kind); }
         catch (err) { return { outcome: "failed", message: `签到请求失败：${String(err?.message ?? err)}` }; }
         if (claimed.unsupported) return { outcome: "inactive", message: "该站没有开启每日签到" };
         if (claimed.error) {
-          if (/已签|already/i.test(claimed.error)) return { outcome: "done", message: "今日已签到" };
+          if (/已签|already/i.test(claimed.error)) return { outcome: "done", message: "今天已签到" };
           return { outcome: "failed", message: `签到失败：${claimed.error}` };
         }
         const amount = Number(claimed?.data?.amount);
+        const streak = Number(claimed?.data?.streak);
         return {
           outcome: "claimed",
           ...(Number.isFinite(amount) ? { credit: amount } : {}),
-          message: `签到成功${Number.isFinite(amount) ? `，获得 ${amount.toFixed(2)} 额度` : ""}`,
+          message: `签到成功${Number.isFinite(amount) ? `，+$${amount.toFixed(2)}` : ""}` +
+            (Number.isFinite(streak) && streak > 0 ? `（连签 ${streak} 天）` : ""),
         };
       },
 
