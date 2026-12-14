@@ -15,6 +15,7 @@
 //   4. 每日签到：magpie 负责调度（auth.checkin 钩子，每个北京日一次），插件只实现「怎么签」
 
 import { openBrowserSession } from "./browser.mjs";
+import { limitFor } from "./contexts.mjs";
 
 const PROVIDER = "jarvis";
 const DEFAULT_BASE = "https://jarvisai.to";
@@ -23,10 +24,9 @@ const PREFIX = "JV"; // 模型显示名前缀：JV-别名-实际模型
 // 兜底模型（未登录 / 动态拉取失败时用）
 const FALLBACK_MODELS = ["gpt-4o", "gpt-4o-mini", "claude-sonnet-4-20250514", "deepseek-chat"];
 
-// 上游 /v1/models 只给 id 和 display_name，不给上下文长度，所以插件不猜：
-// 默认不声明 context（0），让 magpie 的「模型设置 › 上下文窗口」说了算。
-// 想给默认值就用插件选项 contextWindow / contexts（按模型覆盖）。
-const DEFAULT_CONTEXT = 0;
+// 上游 /v1/models 只给 id 和 display_name，不给上下文长度。默认按 200K 声明；
+// 你在 magpie 里设置的（单个模型或「所有模型」）会盖过这个默认值——见 contexts.mjs。
+// 想改插件层面的默认值就用插件选项 contextWindow / contexts（按模型覆盖）。
 const DEFAULT_OUTPUT = 32000;
 
 // ---------------------------------------------------------------- HTTP
@@ -221,19 +221,14 @@ function modelEntry(realId, { apiId, name, context, output } = {}) {
     },
   };
 }
-
-// 同名 key 用 ~id 区分，避免显示重复。
 function aliasOf(k, counts) {
   return counts[k.name] > 1 ? `${k.name}~${k.id}` : k.name;
 }
 
 // 模型 id 直接就是「前缀-别名-实际模型」，不带任何内部标记，UI 里干净可读。
-function buildModelMap(keys, limits = {}) {
+function buildModelMap(keys, limits = {}, provider = null) {
   const out = {};
   const counts = {};
-  const byModel = limits.contexts && typeof limits.contexts === "object" ? limits.contexts : {};
-  const contextWindow = Number.isSafeInteger(limits.contextWindow) && limits.contextWindow > 0
-    ? limits.contextWindow : 0;
   const outputWindow = Number.isSafeInteger(limits.outputWindow) && limits.outputWindow > 0
     ? limits.outputWindow : DEFAULT_OUTPUT;
   for (const k of keys) counts[k.name] = (counts[k.name] ?? 0) + 1;
@@ -242,8 +237,8 @@ function buildModelMap(keys, limits = {}) {
     for (const model of k.models) {
       if (model.startsWith("gpt-image")) continue;
       const id = `${PREFIX}-${alias}-${model}`;
-      const configured = byModel[model];
-      const context = Number.isSafeInteger(configured) && configured > 0 ? configured : contextWindow;
+      // magpie 里你设的（单模型或 provider/*）优先；没设时用插件选项的默认，最后 200K
+      const { context } = limitFor(provider, model, id, limits);
       out[id] = modelEntry(model, { apiId: id, name: id, context, output: outputWindow });
     }
   }
@@ -689,14 +684,14 @@ export const JarvisPlugin = async (input, options) => {
             } catch { return null; }
           });
           const alive = detailed.filter(Boolean);
-          if (alive.length) return buildModelMap(alive, limits);
+          if (alive.length) return buildModelMap(alive, limits, provider);
         }
         // 仅 API key 方式：用当前 key 探测
         const key = String(auth?.key ?? auth?.apiKey ?? "").trim();
         if (!key) return provider.models;
         try {
           const { models } = await listModels(apiBase, key);
-          return models.length ? buildModelMap([{ id: 1, name: "key", models }], limits) : provider.models;
+          return models.length ? buildModelMap([{ id: 1, name: "key", models }], limits, provider) : provider.models;
         } catch { return provider.models; }
       },
     },
