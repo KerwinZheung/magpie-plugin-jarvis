@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-jarvis",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "magpie provider plugin: 贾维斯公益站 (jarvisai.to) Sub2API 网关，账号登录、key 别名、每日签到",
   "type": "module",
   "main": "./index.mjs",
@@ -30,6 +30,7 @@
   },
   "homepage": "https://github.com/KerwinZheung/magpie-plugin-jarvis#readme",
   "magpie": {
+    "icon": "https://raw.githubusercontent.com/KerwinZheung/magpie-plugin-jarvis/main/icon.svg",
     "name": "贾维斯公益站",
     "summary": {
       "en": "Jarvis free gateway (jarvisai.to) OpenAI-compatible gateway: sign-in, key aliases and daily check-in.",
