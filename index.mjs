@@ -44,7 +44,7 @@ async function httpJson(url, { method = "GET", token, body, timeout = 15000 } = 
   const text = await res.text();
   let json = null;
   if (text) { try { json = JSON.parse(text); } catch { json = null; } }
-  return { ok: res.ok, status: res.status, json, text };
+  return { ok: res.ok, status: res.status, json, text, challenge: res.headers.get("cf-mitigated") === "challenge" };
 }
 
 function unwrap(json) {
@@ -281,22 +281,36 @@ function parseTokenInput(raw) {
 //   status:  { user:{banned}, checkin:{done, amount, tomorrow, streak, ladder[], today, month[]}, spend, rebate, ... }
 //   checkin: { amount, streak }
 // 万一站点改回 Sub2API 自带的 /api/checkin 扩展，这里自动回退过去。
+const CHECKIN_ACTION = { id: "open-checkin", label: "打开贾维斯签到页" };
+
+function checkinError(r) {
+  const error = errText(r);
+  const marker = [r.json?.code, r.json?.error?.code, error].join(" ");
+  const captcha = r.challenge || /(?:^|[^a-z])(?:turnstile|captcha)(?:[^a-z]|$)|cf-chl-|人机验证|验证码|\bjust a moment\b/i.test(marker);
+  return { error, captcha };
+}
+
+function checkinResponseOk(r) {
+  return r.ok && !r.challenge && r.json && typeof r.json === "object" && !Array.isArray(r.json);
+}
+
 async function checkinStatus(baseUrl, token) {
   const perks = await httpJson(`${baseUrl}/perks/api/status`, { token });
-  if (perks.ok) return { kind: "perks", data: perks.json ?? {} };
-  if (perks.status !== 404) return { error: errText(perks) };
+  if (checkinResponseOk(perks)) return { kind: "perks", data: perks.json };
+  const failure = checkinError(perks);
+  if (failure.captcha || perks.status !== 404) return failure;
   const ext = await httpJson(`${baseUrl}/api/checkin/status`, { token });
-  if (ext.status === 404) return { unsupported: true };
-  if (!ext.ok) return { error: errText(ext) };
-  return { kind: "ext", data: unwrap(ext.json) ?? {} };
+  if (checkinResponseOk(ext)) return { kind: "ext", data: unwrap(ext.json) ?? {} };
+  const extFailure = checkinError(ext);
+  return !extFailure.captcha && ext.status === 404 ? { unsupported: true } : extFailure;
 }
 
 async function doCheckin(baseUrl, token, kind) {
   const url = kind === "perks" ? `${baseUrl}/perks/api/checkin` : `${baseUrl}/api/checkin`;
   const r = await httpJson(url, { method: "POST", token });
-  if (r.status === 404) return { unsupported: true };
-  if (!r.ok) return { error: errText(r) };
-  return { data: unwrap(r.json) ?? {} };
+  if (checkinResponseOk(r)) return { data: unwrap(r.json) ?? {} };
+  const failure = checkinError(r);
+  return !failure.captcha && r.status === 404 ? { unsupported: true } : failure;
 }
 
 // ---------------------------------------------------------------- 插件主体
@@ -305,6 +319,10 @@ export const JarvisPlugin = async (input, options) => {
   const baseUrl = String(options?.baseUrl ?? DEFAULT_BASE).replace(/\/+$/, "");
   const panelBase = `${baseUrl}/api/v1`;
   const apiBase = `${baseUrl}/v1`;
+  const checkinUrl = baseUrl === DEFAULT_BASE ? `${DEFAULT_BASE}/perks/` : null;
+  const checkinHelp = checkinUrl
+    ? `请在 ${checkinUrl} 登录对应账号，按官网提示完成验证和签到。`
+    : "请在当前供应商的官方网站完成验证和签到。";
   const limits = {
     contextWindow: options?.contextWindow,
     outputWindow: options?.outputWindow,
@@ -528,9 +546,10 @@ export const JarvisPlugin = async (input, options) => {
 
       async usage(getAuth) {
         const auth = await getAuth();
+        const actions = auth && checkinUrl && input?.magpie?.cardActions === true ? { actions: [CHECKIN_ACTION] } : {};
         if (!auth) return { windows: [] };
         let token = String(auth?.metadata?.accessToken ?? "").trim();
-        if (!token) return { windows: [] };
+        if (!token) return { windows: [], ...actions };
         let me = null;
         try { me = await currentUser(panelBase, token); } catch { me = null; }
         if (!me && auth?.metadata?.refreshToken) {
@@ -541,7 +560,7 @@ export const JarvisPlugin = async (input, options) => {
         }
         if (!me) {
           // 面板会话没了也续不上：让用户重新登录，而不是默默显示空
-          return { windows: [], error: "登录已过期，请重新登录", signIn: "expired" };
+          return { windows: [], error: "登录已过期，请重新登录", signIn: "expired", ...actions };
         }
         const windows = [];
         const balance = Number(me.balance ?? me.quota?.remaining ?? me.wallet?.balance);
@@ -549,9 +568,14 @@ export const JarvisPlugin = async (input, options) => {
         if (Number.isFinite(balance)) windows.push({ name: "余额", display: `${balance.toFixed(2)} ${unit}`, aside: true });
         const concurrency = Number(me.concurrency);
         if (Number.isFinite(concurrency) && concurrency > 0) windows.push({ name: "并发上限", display: String(concurrency), aside: true });
-        const out = { plan: null, windows };
+        const out = { plan: null, windows, ...actions };
         if (Number.isFinite(balance)) out.balance = `${balance.toFixed(2)} ${unit}`;
         return out;
+      },
+
+      async action(_getAuth, _provider, { id } = {}) {
+        if (id !== CHECKIN_ACTION.id || !checkinUrl) throw new Error("未知贾维斯操作");
+        return { url: checkinUrl, message: "请在贾维斯官网完成验证和签到。" };
       },
 
       // magpie 在 JWT 过期前续期并写回，签到才能长期可用
@@ -597,6 +621,7 @@ export const JarvisPlugin = async (input, options) => {
         let status;
         try { status = await checkinStatus(baseUrl, token); }
         catch (err) { return { outcome: "failed", message: `无法访问签到接口：${String(err?.message ?? err)}` }; }
+        if (status.captcha) return { outcome: "captcha", message: checkinHelp };
         if (status.unsupported) return { outcome: "inactive", message: "该站没有开启每日签到" };
         if (status.error) {
           if (/expired|过期|失效|401|unauthorized|invalid token|请先登录|未登录|重新登录/i.test(String(status.error))) {
@@ -621,6 +646,7 @@ export const JarvisPlugin = async (input, options) => {
         let claimed;
         try { claimed = await doCheckin(baseUrl, token, status.kind); }
         catch (err) { return { outcome: "failed", message: `签到请求失败：${String(err?.message ?? err)}` }; }
+        if (claimed.captcha) return { outcome: "captcha", message: checkinHelp };
         if (claimed.unsupported) return { outcome: "inactive", message: "该站没有开启每日签到" };
         if (claimed.error) {
           if (/已签|already/i.test(claimed.error)) return { outcome: "done", message: "今天已签到" };
